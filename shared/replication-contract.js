@@ -70,6 +70,7 @@ export const ERROR_MESSAGES = {
   TOKEN_INVALID: 'Replicate Token 无效或无模型权限。',
   BALANCE_REQUIRED: 'Replicate 额度不足。',
   PROVIDER_REJECTED: '供应商拒绝了输入，未自动重试。',
+  PREDICTION_MODEL_MISMATCH: '供应商返回的模型与请求配置不一致，任务已停止。',
   PREDICTION_FAILED: '模型执行失败，未自动重试。',
   INPUT_FINGERPRINT_MISMATCH: '素材摘要不一致，请重新检查上传内容。',
   OUTPUT_OPTION_DISABLED: '当前未开放该分辨率或批量数量。',

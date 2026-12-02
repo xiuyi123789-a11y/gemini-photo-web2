@@ -1,3 +1,4 @@
+import { createSkillStore } from './development/skills.js';
 import pg from 'pg';
 import { randomUUID } from 'node:crypto';
 import { REPLICATION_SCHEMA_SQL } from './replication-store.js';
@@ -26,6 +27,7 @@ export const createStore = (pool) => ({
       );
     `);
     await pool.query(REPLICATION_SCHEMA_SQL);
+    await createSkillStore(pool).init();
   },
   async createUser(username, passwordHash) {
     const { rows } = await pool.query('INSERT INTO users(id, username, password_hash) VALUES($1,$2,$3) RETURNING id, username', [randomUUID(), username, passwordHash]);

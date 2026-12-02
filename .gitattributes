@@ -3,3 +3,4 @@
 Dockerfile text eol=lf
 *.yaml text eol=lf
 Caddyfile text eol=lf
+server/replication-generation-prompt.txt text eol=lf
