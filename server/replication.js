@@ -1,3 +1,5 @@
+import { bindBusinessRoutes } from './development/trace.js';
+import { createPackagedSkillStore } from './development/skills.js';
 import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import { REPLICATION_MODELS, MAX_REFERENCES, isFinalJob, ERROR_MESSAGES, canonicalJson, compositionFailure } from '../shared/replication-contract.js';
@@ -10,9 +12,10 @@ import {usableProductAnalysis} from './replication-prompts.js';
 import { validateAnalysisInput, validateGenerationInput, validateRequestIdentity, validateContourHints, payloadHash, fail, UUID } from './replication-validation.js';
 export { REPLICATION_MODELS };
 
-export function createReplicationRouter({store,assets,getProvider,vision,pollMs,budgetMs,leaseMs,logger,
+export function createReplicationRouter({store,assets,getProvider,vision,pollMs,budgetMs,leaseMs,logger,trace,skills=createPackagedSkillStore(),
   enabled=()=>process.env.REPLICATION_ENABLED!=='false',canSubmit=()=>true,advancedOutputs=process.env.REPLICATION_ADVANCED_OUTPUTS==='true',retentionDays=30,maxReferences=MAX_REFERENCES}) {
-  const router=Router(),worker=createReplicationWorker({store,assets,vision,pollMs,budgetMs,leaseMs,logger});
+  const router=Router(),worker=createReplicationWorker({store,assets,vision,pollMs,budgetMs,leaseMs,logger,trace,skills});
+  const businessRoute=bindBusinessRoutes(router,trace);
   let visionProbe;
   const requireVision=async()=>{
     if(vision)return; // Dependency injection is restricted to application composition/tests.
@@ -62,7 +65,7 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
     const identity={ownerId:req.userId,requestId:input.requestId,kind,inputFingerprint:input.inputFingerprint};
     const hash=payloadHash(input),old=await store.byRequest(req.userId,input.requestId);
     if(old){same(old,kind,hash);return res.status(202).json(await view(old));}
-    let analysisJob;
+    let analysisJob,skillVersion;
     if(kind==='generation') {
       if(input.outputMode!=='model')await requireVision(); // Historical adaptive requests still require reliable local composition.
       analysisJob=await own(req,input.analysisJobId);
@@ -83,6 +86,7 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
       // full-resolution raster below still rejects empty/fully erased input.
       await prepareMasks(s.width,s.height,input.masks,input.protectMasks,{brush:input.brush,subjects,userBrush:input.selectionMode==='user-brush'});
     }
+    if(kind==='generation')skillVersion=await skills.pin();
     const provider=materialsOnly?{accountRef:'local'}:getProvider(req);
     const receipt=await reserve(identity);
     if(receipt.state==='closed')throw fail('REQUEST_CLOSED',410);
@@ -100,7 +104,7 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
       createdAt:Date.now(),updatedAt:Date.now(),expiresAt:Date.now()+retentionDays*86400000,results:[],images:[],analysis,retainOriginals:true,
       ...(materialsOnly?{origin:'local_materials'}:{}),
       total:kind==='analysis'?1:input.count,errorCode:null,workerLease:null,cancelRequested:false,
-      ...(kind==='generation'?{analysisJobId:analysisJob.id,approvedAnalysis:{text:input.selectionMode==='user-brush'?(input.analysisSummary||approved.text||fallback.text).slice(0,16000):approved.text,revisionHash:approved.revisionHash,revision:approved.revision,subjects:approved.data?.scene?.old_product_instances||approved.subjects||[]},input}:{}),assets:null};
+      ...(kind==='generation'?{skillVersion,analysisJobId:analysisJob.id,approvedAnalysis:{text:input.selectionMode==='user-brush'?(input.analysisSummary||approved.text||fallback.text).slice(0,16000):approved.text,revisionHash:approved.revisionHash,revision:approved.revision,subjects:approved.data?.scene?.old_product_instances||approved.subjects||[]},input}:{}),assets:null};
     try {
       job.assets=kind==='analysis'?await assets.prepare(job,input):await assets.cloneMaterials(job,analysisJob);
       if(kind==='generation')job.assets.guide=await assets.saveGuide(job,await createRegionGuide(await assets.read(job,job.assets.source),input,job.approvedAnalysis.subjects));
@@ -108,6 +112,7 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
       if(stored.id!==job.id){await assets.remove(job);same(stored,kind,hash);return res.status(202).json(await view(stored));}
       const accepted=await store.updateRequest(req.userId,input.requestId,r=>r.state==='preparing'&&r.intakeId===intakeId?{...r,state:'accepted',jobId:job.id}:null);
       if(accepted?.state!=='accepted'||accepted.jobId!==job.id){await store.closeRequest(identity);throw fail('REQUEST_CLOSED',410);}
+      trace?.link(req.developmentTrace,job.id);
       res.status(202).json(await view(job));if(!materialsOnly)worker.wake(job,provider);
     } catch(e){
       // No worker has been dispatched until the accepted receipt is durable.
@@ -117,29 +122,29 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
       if(!await store.get(job.id))await assets.remove(job).catch(()=>{});throw e;
     }
   }
-  router.get('/capabilities',route(async(req,res)=>res.json({version:2,enabled:enabled(),maxReferences,
+  businessRoute('replica.capabilities', 'get', '/capabilities',route(async(req,res)=>res.json({version:2,enabled:enabled(),maxReferences,
     submission:{analysis:enabled()&&canSubmit('analysis',req),generation:enabled()&&canSubmit('generation',req)},
     counts:[1,2,4],resolutions:['1K','2K','4K'],models:REPLICATION_MODELS,retentionDays,adaptiveComposition:{configured:!!vision||localVisionConfigured()}})));
-  router.post('/connectivity',route(async(req,res)=>res.json({success:true,models:await getProvider(req).connectivity()})));
-  router.post('/requests',route(async(req,res)=>{
+  businessRoute('replica.connect', 'post', '/connectivity',route(async(req,res)=>res.json({success:true,models:await getProvider(req).connectivity()})));
+  businessRoute('replica.reserve', 'post', '/requests',route(async(req,res)=>{
     if(!enabled())throw fail('FEATURE_DISABLED',503);
     const identity={...validateRequestIdentity(req.body),ownerId:req.userId};
     if(!canSubmit(identity.kind,req))throw fail('FEATURE_DISABLED',503);
     const r=await reserve(identity);
     if(r.state==='closed')throw fail('REQUEST_CLOSED',410);res.status(202).json(receiptView(r));
   }));
-  router.get('/requests/:requestId',route(async(req,res)=>{
+  businessRoute('replica.receipt', 'get', '/requests/:requestId',route(async(req,res)=>{
     if(!UUID.test(req.params.requestId))throw fail('INPUT_INVALID');
     const r=await store.getRequest(req.userId,req.params.requestId);if(!r)throw fail('JOB_NOT_FOUND',404);res.json(receiptView(r));
   }));
-  router.post('/requests/:requestId/close',route(async(req,res)=>{
+  businessRoute('replica.close', 'post', '/requests/:requestId/close',route(async(req,res)=>{
     const identity={...validateRequestIdentity({...req.body,requestId:req.params.requestId}),ownerId:req.userId};
     const result=await store.closeRequest(identity);res.json({closed:result.closed,receipt:receiptView(result.receipt),job:result.job?await view(result.job):null});
   }));
-  router.post('/analysis',route((req,res)=>create(req,res,'analysis')));
-  router.post('/materials',route((req,res)=>create(req,res,'analysis',true)));
-  router.post('/generation',route((req,res)=>create(req,res,'generation')));
-  router.get('/workbench',route(async(req,res)=>{
+  businessRoute('replica.analysis', 'post', '/analysis',route((req,res)=>create(req,res,'analysis')));
+  businessRoute('replica.materials', 'post', '/materials',route((req,res)=>create(req,res,'analysis',true)));
+  businessRoute('replica.generate', 'post', '/generation',route((req,res)=>create(req,res,'generation')));
+  businessRoute('replica.workbench', 'get', '/workbench',route(async(req,res)=>{
     // Completed outputs remain discoverable if local browser markers are lost.
     // This endpoint only reads records, never wakes a worker or provider.
     const started=performance.now();
@@ -153,19 +158,19 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
     const result={jobs:await Promise.all([analysis,generation].filter(Boolean).map(view)),pendingJobs:await Promise.all(jobs.filter(j=>!isFinalJob(j)).map(view)),requests:intakes.flat().map(receiptView)};
     res.set('Server-Timing',`workbench;dur=${(performance.now()-started).toFixed(1)}`);res.json(result);
   }));
-  router.get('/active',route(async(req,res)=>{
+  businessRoute('replica.active', 'get', '/active',route(async(req,res)=>{
     if(!['analysis','generation'].includes(req.query.kind))throw fail('INPUT_INVALID');
     const jobs=(await store.list(req.userId)).filter(j=>j.ownerId===req.userId&&j.kind===req.query.kind&&!isFinalJob(j));
     res.json({jobs:await Promise.all(jobs.map(j=>view(j))),requests:(await store.activeRequests(req.userId,req.query.kind)).map(receiptView)});
   }));
-  router.get('/request/:requestId',route(async(req,res)=>{
+  businessRoute('replica.by-request', 'get', '/request/:requestId',route(async(req,res)=>{
     if(!UUID.test(req.params.requestId))throw fail('JOB_NOT_FOUND',404);
     const job=await store.byRequest(req.userId,req.params.requestId);if(!job)throw fail('JOB_NOT_FOUND',404);
     res.json(await view(job));
   }));
   const read=route(async(req,res)=>{const job=await own(req,req.params.id);res.json(await view(job));});
-  router.get('/jobs/:id',read);router.get('/:id',read);
-  router.post('/jobs/:id/resume',route(async(req,res)=>{
+  businessRoute('replica.read', 'get', '/jobs/:id',read);businessRoute('replica.legacy.read', 'get', '/:id',read);
+  businessRoute('replica.resume', 'post', '/jobs/:id/resume',route(async(req,res)=>{
     let job=await own(req,req.params.id);
     if(job.kind==='generation'&&job.status==='quality_failed'&&job.errorCode==='OUTPUT_INVALID'&&!job.results.length){
       const attempts=await store.attempts(job.id);
@@ -192,8 +197,8 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
     const next=await store.update(job.id,j=>isFinalJob(j)?null:{...j,cancelRequested:true,status:'cancel_requested',stage:'cancel_requested'});
     worker.wake(next,provider,{resumeOnly:true});res.status(202).json(await view(next));
   });
-  router.post('/jobs/:id/cancel',cancel);router.post('/:id/cancel',cancel);
-  router.post('/jobs/:id/revision',route(async(req,res)=>{
+  businessRoute('replica.cancel', 'post', '/jobs/:id/cancel',cancel);businessRoute('replica.legacy.cancel', 'post', '/:id/cancel',cancel);
+  businessRoute('replica.revision', 'post', '/jobs/:id/revision',route(async(req,res)=>{
     const job=await own(req,req.params.id),{text,previousHash}=req.body||{};
     if(job.kind!=='analysis'||job.status!=='succeeded'||!job.analysis?.data)throw fail('ANALYSIS_REQUIRED',409);
     if(typeof text!=='string')throw fail('INPUT_INVALID');
@@ -202,7 +207,7 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
     const next=await store.update(job.id,j=>{if(j.analysis.revisionHash!==previousHash){conflict=true;return null;}return {...j,analysis:{...j.analysis,text:summary,revision:j.analysis.revision+1,revisionHash:sha256(summary),confirmedAt:Date.now()}};});
     if(conflict)throw fail('ANALYSIS_STALE',409);res.json(await view(next));
   }));
-  router.post('/jobs/:id/review',route(async(req,res)=>{
+  businessRoute('replica.review.result', 'post', '/jobs/:id/review',route(async(req,res)=>{
     const job=await own(req,req.params.id),{decision,checks}=req.body||{};
     if(job.kind!=='generation'||job.status!=='completed_needs_review')throw fail('REVIEW_NOT_AVAILABLE',409);
     if(!['accept','reject'].includes(decision))throw fail('INPUT_INVALID');
@@ -214,7 +219,7 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
   }));
   // Explicit, local-only reprocessing creates a new record; old images and jobs remain immutable.
   // This endpoint never calls getProvider and works even while paid submissions are disabled.
-  router.post('/jobs/:id/recompose',route(async(req,res)=>{
+  businessRoute('replica.recompose', 'post', '/jobs/:id/recompose',route(async(req,res)=>{
     const previous=await own(req,req.params.id);
     if(previous.kind!=='generation'||!isFinalJob(previous))throw fail('REVIEW_NOT_AVAILABLE',409);
     const raw=previous.results.at(-1)?.raw||previous.pendingRaw;if(!raw)throw fail('OUTPUT_INVALID',422);
@@ -230,10 +235,11 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
     job.assets.raw=await assets.saveRawBytes(job,1,await assets.read(previous,raw));
     const stored=await store.create(job);
     if(stored.id!==job.id){await assets.remove(job);same(stored,'generation',hash);return res.status(202).json(await view(stored));}
+    trace?.link(req.developmentTrace,job.id);
     res.status(202).json(await view(job));worker.wake(job,{accountRef:'local'});
   }));
   // Manual reconciliation is explicit and evidence-bound. Never guess from neighboring timestamps.
-  router.post('/jobs/:id/reconcile',route(async(req,res)=>{
+  businessRoute('replica.reconcile', 'post', '/jobs/:id/reconcile',route(async(req,res)=>{
     const job=await own(req,req.params.id);
     if(!['submission_unknown','cancel_unknown'].includes(job.status))throw fail('RECONCILIATION_NOT_REQUIRED',409);
     const provider=getProvider(req);if(provider.accountRef!==job.providerAccountRef)throw fail('PROVIDER_ACCOUNT_MISMATCH',409);
@@ -247,7 +253,7 @@ export function createReplicationRouter({store,assets,getProvider,vision,pollMs,
     const next=await store.update(job.id,j=>({...j,status:j.cancelRequested?'cancel_requested':'running',errorCode:null}));
     worker.wake(next,provider,{resumeOnly:true});res.json(await view(next));
   }));
-  router.get('/assets/:id/:name',route(async(req,res)=>{
+  businessRoute('replica.assets', 'get', '/assets/:id/:name',route(async(req,res)=>{
     const job=await own(req,req.params.id);
     const list=[job.assets.source,job.assets.inferenceSource,job.assets.guide,job.assets.raw,...job.assets.references,...job.results.flatMap(r=>[r.raw,r.composite,...Object.values(r.compositeMasks||{})]),job.pendingRaw].filter(Boolean);
     const asset=list.find(a=>a.name===req.params.name);if(!asset)throw fail('JOB_NOT_FOUND',404);

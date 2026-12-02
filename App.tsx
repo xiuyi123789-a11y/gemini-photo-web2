@@ -1,9 +1,10 @@
+import { studioViews } from './shared/studio-views.js';
 import { setStorageUser } from './services/browserStorage';
 import { userStorage } from './services/browserStorage';
 
 import './index.css';
 
-import React, { useEffect, useMemo, useRef, useState, useCallback, lazy, Suspense } from 'react';
+import React, { useEffect, useRef, useState, useCallback, lazy, Suspense } from 'react';
 import { Header } from './components/Header';
 const AnalysisView=lazy(()=>import('./components/AnalysisView').then(m=>({default:m.AnalysisView})));
 const GenerationView=lazy(()=>import('./components/GenerationView').then(m=>({default:m.GenerationView})));
@@ -23,7 +24,7 @@ const App: React.FC = () => {
   const [identity, setIdentity] = useState<{ mode: string; user: { id: string; username: string } | null } | null>(null);
   const [authError, setAuthError] = useState(false);
   useEffect(() => {
-    fetch('/api/auth/me').then(r => { if (!r.ok) throw new Error(); return r.json(); }).then(identity => { setStorageUser(identity.user?.id || null); const saved=userStorage.getItem('currentView') as View; setCurrentViewState(['home','analyze','generate','retouch','replicate','knowledge'].includes(saved)?saved:'analyze'); setIdentity(identity); }).catch(() => setAuthError(true));
+    fetch('/api/auth/me').then(r => { if (!r.ok) throw new Error(); return r.json(); }).then(identity => { setStorageUser(identity.user?.id || null); const saved=userStorage.getItem('currentView') as View; setCurrentViewState(studioViews.some(view=>view.id===saved)?saved:'analyze'); setIdentity(identity); }).catch(() => setAuthError(true));
   }, []);
   const [currentView, setCurrentViewState] = useState<View>(() => {
       return (userStorage.getItem('currentView') as View) || 'analyze';
@@ -51,16 +52,8 @@ const App: React.FC = () => {
     setCurrentView('generate');
   }, []);
 
-  const navItems = useMemo(() => {
-    return [
-      { label: '首页', viewName: 'home' as const, Icon: HomeIcon },
-      { label: '智能解析', viewName: 'analyze' as const, Icon: MagicWandIcon },
-      { label: '创意生成', viewName: 'generate' as const, Icon: PlayIcon },
-      { label: '图像处理', viewName: 'retouch' as const, Icon: RefreshIcon },
-      { label: '图像复刻', viewName: 'replicate' as const, Icon: Copy },
-      { label: '灵感知识库', viewName: 'knowledge' as const, Icon: BookOpenIcon }
-    ];
-  }, []);
+  const viewIcons = { home: HomeIcon, analyze: MagicWandIcon, generate: PlayIcon, retouch: RefreshIcon, replicate: Copy, knowledge: BookOpenIcon };
+  const navItems = studioViews.map(({id,label})=>({label,viewName:id as View,Icon:viewIcons[id as View]}));
 
   const NavButton: React.FC<{
     label: string;

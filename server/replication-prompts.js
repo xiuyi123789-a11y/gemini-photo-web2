@@ -14,14 +14,14 @@ export function analysisPrompt(input) {
 {"schema_version":"1.0","new_product":{"category":"实际类别","brand":null,"colors":["可见颜色"],"observed_features":[{"name":"可见结构","evidence_refs":[1],"certainty":"observed"}],"uncertainties":[]},"reference_views":[{"ref_index":1,"view":"other","visible_features":["可见事实"]}],"scene":{"old_product_instances":[{"instance_id":"target_1","location":"画面位置","visible_view":"unknown","occluders":[],"bbox":[0.1,0.2,0.3,0.4],"selection_required":true}],"lighting":{"direction":"unknown","temperature":"unknown"}},"old_new_differences":[{"attribute":"结构","observation":"可观察差异或unknown"}],"warnings":[]}
 reference_views必须覆盖每张上传参考且索引不重复；certainty仅observed|uncertain|unknown。所有目标都selection_required=true，用户稍后确认替换范围。不要调用或请求任何图像模型。`;
 }
-export function generationPrompt(input, analysisSummary,{referenceCount=0,subjects=[]}={}) {
+export function generationPrompt(input, analysisSummary,{referenceCount=0,subjects=[],template=GENERATION_PROMPT_TEMPLATE}={}) {
   const selected=input.selectedInstances.map(id=>{
     const s=subjects.find(s=>s.instance_id===id);return s?{instance_id:id,位置:s.location,朝向:s.visible_view,遮挡物:s.occluders,bbox:s.bbox}:{instance_id:id};
   });
   const targets=`图片顺序：第1张为场景原图，第2至第${referenceCount+1}张为新产品参考图，最后第${referenceCount+2}张为区域指引图（蓝色为确认范围）。\n`+
     (input.selectionMode==='user-brush'?'用户确认：以区域指引图中的蓝色涂抹确定需要替换的旧产品。AI分析中的原图物品数量、位置描述及矩形框仅供参考，不得覆盖用户选择。仅替换涂抹指向的产品，未涂抹的同类产品保持原样；涂抹不作为新产品轮廓的裁切边界。':JSON.stringify(selected));
   const values={'产品特征分析':analysisSummary,'待替换主体及其位置':targets,'用户补充要求':input.notes||'无'};
-  return GENERATION_PROMPT_TEMPLATE.replace(/\{\{(产品特征分析|待替换主体及其位置|用户补充要求)\}\}/g,(_,key)=>values[key]);
+  return template.replace(/\{\{(产品特征分析|待替换主体及其位置|用户补充要求)\}\}/g,(_,key)=>values[key]);
 }
 
 const bad = () => { throw Object.assign(new Error('ANALYSIS_SCHEMA_INVALID'), { code: 'ANALYSIS_SCHEMA_INVALID' }); };

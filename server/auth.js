@@ -1,3 +1,4 @@
+import { bindBusinessRoutes } from './development/trace.js';
 import { Router } from 'express';
 import { scrypt, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -23,8 +24,9 @@ const readToken = req => {
   return token && /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
 };
 
-export function createAuth(store, { secure = process.env.NODE_ENV === 'production' } = {}) {
+export function createAuth(store, { secure = process.env.NODE_ENV === 'production', trace } = {}) {
   const router = Router();
+  const businessRoute = bindBusinessRoutes(router,trace);
   const attempts = new Map();
   const cookieOptions = { httpOnly: true, secure, sameSite: 'strict', path: '/' };
   // Use the same scrypt cost for unknown usernames to avoid a cheap enumeration path.
@@ -46,13 +48,13 @@ export function createAuth(store, { secure = process.env.NODE_ENV === 'productio
     req.authUser = user;
     next();
   };
-  router.get('/me', async (req, res) => {
+  businessRoute('accounts.me', 'get', '/me', async (req, res) => {
     if (!store) return res.json({ mode: 'legacy', user: null });
     const token = readToken(req);
     const user = token ? await store.getSession(digest(token)) : null;
     res.json({ mode: 'accounts', user: user || null });
   });
-  router.post('/login', async (req, res) => {
+  businessRoute('accounts.login', 'post', '/login', async (req, res) => {
     if (!store) return res.status(503).json({ error: '账号模式需要 PostgreSQL' });
     const now = Date.now();
     for (const [key, record] of attempts) if (record.until <= now) attempts.delete(key);
@@ -81,7 +83,7 @@ export function createAuth(store, { secure = process.env.NODE_ENV === 'productio
     res.cookie(COOKIE, token, { ...cookieOptions, maxAge: TTL });
     res.json({ user: { id: user.id, username: user.username } });
   });
-  router.post('/logout', async (req, res) => {
+  businessRoute('accounts.logout', 'post', '/logout', async (req, res) => {
     const token = readToken(req);
     if (store && token) await store.removeSession(digest(token));
     res.clearCookie(COOKIE, cookieOptions);
